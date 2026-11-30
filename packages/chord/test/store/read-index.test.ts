@@ -16,9 +16,9 @@ import { sqliteBackend } from "../../src/store/backend.ts";
 import { and, eq, inArray } from "../../src/store/expression.ts";
 import { OpenQuery, type OpenRead } from "../../src/store/open-query.ts";
 import { type Query, query } from "../../src/store/query.ts";
-import { identityOf, Read, type ReadKind, type ReadRun } from "../../src/store/read.ts";
+import { BETWEEN, Read, type ReadKind, type ReadRun } from "../../src/store/read.ts";
 import { ReadIndex } from "../../src/store/read-index.ts";
-import { ReadPlan } from "../../src/store/read-plan.ts";
+import { identityOf, ReadPlan } from "../../src/store/read-plan.ts";
 import { ReadRefresh } from "../../src/store/reads.ts";
 import type { KeyedChange } from "../../src/store/skip.ts";
 import type { StagedWrite } from "../../src/store/step.ts";
@@ -27,7 +27,9 @@ import { openStore } from "../../src/store/store.ts";
 import { defineTable } from "../../src/store/table.ts";
 import { TableChanges } from "../../src/store/table-changes.ts";
 import type { TableHandle } from "../../src/store/table-handle.ts";
-import { expectCollected, memoryStore, metered, tableIn } from "../support.ts";
+import type { WindowRun } from "../../src/store/window.ts";
+import { spliced, splicesOf } from "../../src/store/window-rows.ts";
+import { expectCollected, holdNextCommit, memoryStore, metered, tableIn } from "../support.ts";
 import {
 	closeWorld,
 	commit,
@@ -67,12 +69,18 @@ async function openReads(handle: TableHandle, count: number, q: (index: number) 
 	const runs: ReadRun[][] = [];
 	for (let index = 0; index < count; index++) {
 		const spec = { query: q(index), table: handle.sql.table, projection: {}, owner };
-		const opened = new OpenQuery({ store: store!, batch }, spec, what?.kind ?? "rows", () => {}, BACKGROUND_CONTEXT);
+		const opened = new OpenQuery(
+			{ store: store!, batch },
+			spec,
+			what?.kind === "count" ? "count" : "rows",
+			{ rebound: () => {} },
+			BACKGROUND_CONTEXT,
+		);
 		const adopted: ReadRun[] = [];
 		const open = opened.read(what ?? { kind: "rows", range: { limit: 20 } }, {
 			adopt: (run) => void adopted.push(run),
 		});
-		await open.load();
+		await open.load(BACKGROUND_CONTEXT);
 		queries.push(opened);
 		opens.push(open);
 		runs.push(adopted);
@@ -163,8 +171,16 @@ describe("candidates", () => {
 				projection: {},
 				owner: {},
 			};
-			const opened = new OpenQuery({ store: store!, batch }, spec, "rows", () => {}, BACKGROUND_CONTEXT);
-			await opened.read({ kind: "rows", range: { limit: 20 } }, { adopt: () => void log.push(index) }).load();
+			const opened = new OpenQuery(
+				{ store: store!, batch },
+				spec,
+				"rows",
+				{ rebound: () => {} },
+				BACKGROUND_CONTEXT,
+			);
+			await opened
+				.read({ kind: "rows", range: { limit: 20 } }, { adopt: () => void log.push(index) })
+				.load(BACKGROUND_CONTEXT);
 			return opened;
 		};
 		const meter = await metered();
@@ -186,16 +202,25 @@ describe("candidates", () => {
 		expect(log).toEqual([]);
 	});
 
-	it("a read run again is filed last under the keys it keeps again, as filing it anew did (hot-path pass)", async () => {
-		// Only the keys it no longer keeps lose it and only new ones gain it; a key it keeps again still has it last.
+	it("a read run again stays where it was filed under the keys it keeps again", async () => {
+		// Only the keys it no longer keeps lose it and only new ones gain it; under a key it keeps again the reads are
+		// candidates in the order they came to keep it.
 		store = await memoryStore();
 		const entries = await tableIn(store, Entries);
 		const batch = new Batch(() => {}, undefined);
 		const log: string[] = [];
 		const open = async (name: string, q: Query) => {
 			const spec = { query: q, table: entries.sql.table, projection: {}, owner: {} };
-			const opened = new OpenQuery({ store: store!, batch }, spec, "rows", () => {}, BACKGROUND_CONTEXT);
-			await opened.read({ kind: "rows", range: { limit: 20 } }, { adopt: () => void log.push(name) }).load();
+			const opened = new OpenQuery(
+				{ store: store!, batch },
+				spec,
+				"rows",
+				{ rebound: () => {} },
+				BACKGROUND_CONTEXT,
+			);
+			await opened
+				.read({ kind: "rows", range: { limit: 20 } }, { adopt: () => void log.push(name) })
+				.load(BACKGROUND_CONTEXT);
 			return opened;
 		};
 		const meter = await metered();
@@ -213,13 +238,95 @@ describe("candidates", () => {
 		log.length = 0;
 		await costOf(entries, batch, meter, edit);
 		expect(log).toEqual(["notes", "session"]);
-		// Another note: the notes' read alone runs, and is filed again behind the session's read under (s0, 1).
+		// Another note: the notes' read alone runs, and stays before the session's read under (s0, 1).
 		await costOf(entries, batch, meter, (changes) => changes.put({ ...row, session: "s1" }));
 		log.length = 0;
 		await costOf(entries, batch, meter, edit);
-		expect(log).toEqual(["session", "notes"]);
+		expect(log).toEqual(["notes", "session"]);
 		notes.close();
 		session.close();
+	});
+
+	it("a run that keeps the keys it kept files none of them again (ERNDL-1176, step 4: issue test 8)", async () => {
+		// Two reads keep the same 500 keys: before, a read moved itself behind the other under each key it kept again, at
+		// its run and at its adoption (a removal and an insertion per key: 6,000 changes for this commit); now only keys
+		// that come or go change.
+		store = await memoryStore();
+		const entries = await tableIn(store, Entries);
+		const meter = await metered();
+		await costOf(entries, new Batch(() => {}, undefined), meter, (changes) => {
+			for (let id = 0; id < 500; id++) changes.put({ session: "s0", id, kind: "note", text: "" });
+		});
+		const { batch, runs } = await openReads(
+			entries,
+			2,
+			(index) =>
+				index === 0
+					? query(Entries).where((e) => eq(e.session, "s0"))
+					: query(Entries).where((e) => eq(e.kind, "note")),
+			{ kind: "rows", range: { limit: 1_000 } },
+		);
+		// Changes of the sets of reads filed under a key: counted while the commit runs.
+		let filedWrites = 0;
+		const { add, delete: remove, has } = Set.prototype;
+		Set.prototype.add = function (this: Set<unknown>, value: unknown) {
+			if (value instanceof Read && !has.call(this, value)) filedWrites++;
+			return add.call(this, value);
+		};
+		Set.prototype.delete = function (this: Set<unknown>, value: unknown) {
+			if (value instanceof Read && has.call(this, value)) filedWrites++;
+			return remove.call(this, value);
+		};
+		try {
+			// The text is mapped by both: both run, each keeps its 500 keys.
+			const edit = (changes: TableChanges) => changes.update({ session: "s0", id: 7 }, { text: "x" });
+			expect(await costOf(entries, batch, meter, edit)).toMatchObject({ runs: 2 });
+		} finally {
+			Set.prototype.add = add;
+			Set.prototype.delete = remove;
+		}
+		expect(runs.map((each) => each.length)).toEqual([2, 2]);
+		expect(filedWrites).toBe(0);
+	});
+
+	it("candidates under keys many reads keep cost no ordering work (ERNDL-1176, step 4 review, Opus S1)", async () => {
+		// 100 reads keep the same 500 keys; 500 keyed updates of a column none of them reads: each read is a candidate
+		// and skips without a probe. The reads are candidates in the order they came to keep a key: no copy, no sort.
+		store = await memoryStore();
+		const entries = await tableIn(store, Entries);
+		const meter = await metered();
+		await costOf(entries, new Batch(() => {}, undefined), meter, (changes) => {
+			for (let id = 0; id < 500; id++) changes.put({ session: "s0", id, kind: "note", text: "" });
+		});
+		const batch = new Batch(() => {}, undefined);
+		const queries: OpenQuery[] = [];
+		for (let index = 0; index < 100; index++) {
+			const spec = {
+				query: query(Entries).where((e) => eq(e.session, "s0")),
+				table: entries.sql.table,
+				projection: { reads: ["session", "id", "kind"] },
+				owner: {},
+			};
+			const opened = new OpenQuery({ store, batch }, spec, "rows", { rebound: () => {} }, BACKGROUND_CONTEXT);
+			await opened.read({ kind: "rows", range: { limit: 1_000 } }, { adopt: () => {} }).load(BACKGROUND_CONTEXT);
+			queries.push(opened);
+		}
+		let sorts = 0;
+		const { sort } = Array.prototype;
+		Array.prototype.sort = function <T>(this: T[], compare?: (a: T, b: T) => number) {
+			sorts++;
+			return sort.call(this, compare) as T[];
+		};
+		try {
+			const edits = (changes: TableChanges) => {
+				for (let id = 0; id < 500; id++) changes.update({ session: "s0", id }, { text: "x" });
+			};
+			expect(await costOf(entries, batch, meter, edits)).toMatchObject({ runs: 0, probes: 0, skips: 100 });
+		} finally {
+			Array.prototype.sort = sort;
+		}
+		expect(sorts).toBe(0);
+		for (const opened of queries) opened.close();
 	});
 
 	it("an `in` files a read once per value, up to 32 combinations; a column past that is left out of its bucket", async () => {
@@ -304,7 +411,7 @@ describe("candidates", () => {
 			projection: {},
 			owner: {},
 		};
-		const opened = new OpenQuery({ store, batch }, spec, "rows", () => {}, BACKGROUND_CONTEXT);
+		const opened = new OpenQuery({ store, batch }, spec, "rows", { rebound: () => {} }, BACKGROUND_CONTEXT);
 		const runs: ReadRun[] = [];
 		// Registered, not loaded: a commit of another session's row runs it.
 		opened.read({ kind: "rows", range: { limit: 5 } }, { adopt: (run) => void runs.push(run) });
@@ -481,7 +588,7 @@ describe("composite keys, compared by the base's identity (hot-path review)", ()
 				);
 				await commit(w, BACKGROUND_CONTEXT, (changes) => changes(Points).delete({ session: "room", id: 17 }));
 				const fresh = await store.read(
-					(executor) => read.open.read!.fetch(executor, BACKGROUND_CONTEXT),
+					(executor) => read.open.read!.fetch(executor, BACKGROUND_CONTEXT, BETWEEN),
 					BACKGROUND_CONTEXT,
 				);
 				expect(fresh).toMatchObject({ kind: "rows", result: { rows: [] } });
@@ -502,12 +609,12 @@ describe("composite keys, compared by the base's identity (hot-path review)", ()
 		const what = { kind: "rows", range: { limit: 20 } } as const;
 		await openRead(w, { name: "teams", query: query(Teams), table: Teams, what }, BACKGROUND_CONTEXT);
 		const read = w.store.reads.on(w.handles.teams.sql.table)?.values().next().value;
-		expect(read?.kept()?.[0]?.size).toBe(2);
+		expect([...(read?.kept()?.[0]?.keys() ?? [])].length).toBe(2);
 	});
 
-	it("six more integer columns in a composite key do not quadruple a filed read's retained memory", () => {
+	it("six more integer columns in a composite key do not quadruple a filed read's retained memory", async () => {
 		const count = 12_000;
-		const bytes = (width: number): number => {
+		const bytes = async (width: number): Promise<number> => {
 			const key = Array.from({ length: width }, (_, at) => `c${at}`);
 			const columns = { ...Object.fromEntries(key.map((name) => [name, int()])), active: str() };
 			const definition = defineTable("record", { version: 1, columns, key: key as never });
@@ -520,16 +627,21 @@ describe("composite keys, compared by the base's identity (hot-path review)", ()
 			for (let round = 0; round < 3; round++) {
 				const index = new ReadIndex();
 				const read = new Read(plan, { kind: "rows", range: { limit: count } }, { adopt() {} }, 0);
+				// A run over the rows as the backend returns them.
+				const run = await read.fetch(
+					{ all: async () => rows as never, get: async () => undefined },
+					BACKGROUND_CONTEXT,
+					BETWEEN,
+				);
 				const before = heapNow();
 				index.add(read);
-				read.know(rows);
+				read.adopt(run);
 				measured.push((heapNow() - before) / count);
 				index.delete(read);
-				read.forget();
 			}
 			return measured.sort((a, b) => a - b)[1]!;
 		};
-		expect(bytes(8) / bytes(2)).toBeLessThan(4);
+		expect((await bytes(8)) / (await bytes(2))).toBeLessThan(4);
 	});
 });
 
@@ -541,3 +653,225 @@ function heapNow(): number {
 
 setFlagsFromString("--expose-gc");
 const gcNow = runInNewContext("gc") as () => void;
+
+describe("a list window's keys (D61)", () => {
+	const Items = defineTable("items", {
+		version: 1,
+		columns: { id: int(), kind: str(), at: int() },
+		key: ["id"],
+		indexes: { by_kind: ["kind", "at"] },
+	});
+	type Row = { readonly id: number; readonly kind: string; readonly at: number };
+	const row = (id: number): Row => ({ id, kind: "a", at: id });
+
+	/** A window read of kind "a" filed in an index of its own, adopted at rows 3, 2, 1. */
+	async function filedWindow() {
+		store = await memoryStore();
+		const { table } = (await tableIn(store, Items)).sql;
+		const q = query(Items)
+			.where((i) => eq(i.kind, "a"))
+			.orderBy((i) => i.at, "desc");
+		const plan = new ReadPlan(q, table, {}, "rows", store.reads);
+		const read = new Read(plan, { kind: "window", first: 10, from: { kind: "first", asked: 0 } }, { adopt() {} }, 0);
+		const index = new ReadIndex();
+		index.add(read);
+		/** A reader whose runs return `rows`. */
+		const reader = (rows: readonly Row[]) => ({ all: async () => rows as never, get: async () => undefined });
+		read.adopt(await read.fetch(reader([row(3), row(2), row(1)]), BACKGROUND_CONTEXT, BETWEEN));
+		/** The window's run that takes `out` out of `base` and puts `rows` in. */
+		const splicing = (base: readonly Row[], out: number[], rows: number[]): WindowRun => {
+			const leaving = base.filter((each) => out.includes(each.id));
+			const splices = splicesOf(plan, base, leaving, new Map(rows.map((id) => [id, row(id)])));
+			return {
+				kind: "window",
+				rows: spliced(base, splices, (at) => splices[at]!.inserted),
+				state: { end: undefined, mores: 0 },
+				change: { kind: "spliced", base, splices },
+			};
+		};
+		/** The keys of `ids` a deletion finds the window filed under. */
+		const filed = async (...ids: number[]): Promise<number[]> => {
+			const found: number[] = [];
+			for (const id of ids) {
+				const into = new Map();
+				const change: KeyedChange = { table, kind: "delete", key: { id }, assigned: undefined };
+				await index.candidates(table, [change], { get: async () => undefined } as never, into);
+				if (into.has(read)) found.push(id);
+			}
+			return found;
+		};
+		return { read, index, reader, splicing, filed };
+	}
+
+	it("are filed by the keys its splices put in and unfiled by those they took out, a dropped group's too", async () => {
+		const { read, index, splicing, filed } = await filedWindow();
+		expect(await filed(1, 2, 3, 4)).toEqual([1, 2, 3]);
+		const step = {} as never;
+		const first = splicing([row(3), row(2), row(1)], [2], [4]);
+		read.ran(step, first);
+		// A group's run not adopted yet: its rows' keys are filed, and the adopted ones stay.
+		expect(await filed(1, 2, 3, 4)).toEqual([1, 2, 3, 4]);
+		read.adopt(first);
+		expect(await filed(1, 2, 3, 4)).toEqual([1, 3, 4]);
+		const dropped = splicing(first.rows as Row[], [], [5]);
+		read.ran({} as never, dropped);
+		expect(await filed(5)).toEqual([5]);
+		read.discard(dropped);
+		expect(await filed(1, 3, 4, 5)).toEqual([1, 3, 4]);
+		// A run of another backend transaction drops a stale group's run, and its keys.
+		read.ran({} as never, splicing(first.rows as Row[], [], [6]));
+		read.ran({} as never, splicing(first.rows as Row[], [], [7]));
+		expect(await filed(6, 7)).toEqual([7]);
+		index.delete(read);
+		expect(await filed(1, 3, 4, 7)).toEqual([]);
+	});
+
+	// Round 7 (Opus M1, Fable M1, Astra M1): a group's spliced step took key 2 out, its later step ran the window whole;
+	// adopting the splice changed the adopted rows in place, so no view the index walked showed 2 gone: it stayed filed,
+	// also after the read was deleted (the dead read retained, and a candidate of every later write of 2).
+	it("unfile a key a group's spliced step took out when a later step of the group ran the window whole", async () => {
+		const { read, index, reader, splicing, filed } = await filedWindow();
+		const step = {} as never;
+		const first = splicing([row(3), row(2), row(1)], [2], []);
+		read.ran(step, first);
+		const second = await read.fetch(reader([row(3), row(1)]), BACKGROUND_CONTEXT, {
+			kind: "step",
+			transaction: step,
+		});
+		read.ran(step, second);
+		read.adopt(first);
+		read.adopt(second);
+		expect(await filed(1, 2, 3)).toEqual([1, 3]);
+		index.delete(read);
+		expect(await filed(1, 2, 3)).toEqual([]);
+	});
+
+	it("unfile it too when a failed step comes between and the group heals through a whole run", async () => {
+		const { read, index, reader, splicing, filed } = await filedWindow();
+		const step = {} as never;
+		const first = splicing([row(3), row(2), row(1)], [2], []);
+		read.ran(step, first);
+		const failed = { kind: "failed", error: new Error("step 2") } as const;
+		read.ran(step, failed);
+		const third = await read.fetch(reader([row(3), row(1)]), BACKGROUND_CONTEXT, { kind: "step", transaction: step });
+		read.ran(step, third);
+		read.adopt(first);
+		read.adopt(failed);
+		read.adopt(third);
+		expect(await filed(1, 2, 3)).toEqual([1, 3]);
+		index.delete(read);
+		expect(await filed(1, 2, 3)).toEqual([]);
+	});
+
+	it("keep a key a group's spliced step took out while a later step's whole run still holds it", async () => {
+		const { read, splicing, reader, filed } = await filedWindow();
+		const step = {} as never;
+		const first = splicing([row(3), row(2), row(1)], [2], []);
+		read.ran(step, first);
+		// The later step put row 2 back: its whole run holds it.
+		const second = await read.fetch(reader([row(3), row(2), row(1)]), BACKGROUND_CONTEXT, {
+			kind: "step",
+			transaction: step,
+		});
+		read.ran(step, second);
+		read.adopt(first);
+		expect(await filed(2)).toEqual([2]);
+		read.adopt(second);
+		expect(await filed(1, 2, 3)).toEqual([1, 2, 3]);
+	});
+
+	/** A store with the items table (rows 1 to 5 of kind "a") and another table, and commits with their reads' refresh. */
+	async function committing() {
+		store = await memoryStore();
+		const s = store;
+		const items = await tableIn(s, Items);
+		const other = await tableIn(s, defineTable("other", { version: 1, columns: { id: int() }, key: ["id"] }));
+		const batch = new Batch(() => {}, undefined);
+		const meter = await metered();
+		const commitOf = (handle: TableHandle, write: (changes: TableChanges) => void): Promise<number> => {
+			const staged: StagedWrite[] = [];
+			const changes = new TableChanges(handle, staged);
+			write(changes);
+			const refresh = new ReadRefresh(s.reads, [handle.sql.table], () => changes.changes(), meter.context);
+			staged.push(refresh.write);
+			const fence = { admit: () => true, adopt: () => batch.commit(() => refresh.adopt(), meter.context) };
+			return s.commit(staged, fence, meter.context);
+		};
+		await commitOf(items, (c) => {
+			for (let id = 1; id <= 5; id++) c.put({ id, kind: "a", at: id });
+		});
+		/** An open query of the items of `kind`, newest first. */
+		const opened = (kind: string) => {
+			const spec = {
+				query: query(Items)
+					.where((i) => eq(i.kind, kind))
+					.orderBy((i) => i.at, "desc"),
+				table: items.sql.table,
+				projection: {},
+				owner: {},
+			};
+			return new OpenQuery({ store: s, batch }, spec, "rows", { rebound: () => {} }, BACKGROUND_CONTEXT);
+		};
+		/** Runs `writes` as one commit group: queued behind a held commit of the other table. */
+		const grouped = async (...writes: ((changes: TableChanges) => void)[]): Promise<void> => {
+			const hold = holdNextCommit(s);
+			const running = commitOf(other, (c) => c.put({ id: 1 }));
+			await hold.entered;
+			const queued = writes.map((write) => commitOf(items, write));
+			hold.release();
+			await Promise.all([running, ...queued]);
+		};
+		return { s, items, meter, commitOf, opened, grouped };
+	}
+
+	// Round 7 (Opus M1, through the store): the same group as real commits, a keyed delete then a bulk write; once the
+	// window's query closed, a later delete of the row still tested the dead read, and its Read was never collected.
+	for (const second of ["a bulk write", "a keyed delete"] as const) {
+		it(`leave no key of a closed window filed after a group of a followed delete and ${second}`, async () => {
+			const { s, items, meter, commitOf, opened, grouped } = await committing();
+			// A plain read of the table keeps the table's index alive after the window closes.
+			const keeper = opened("b");
+			await keeper.read({ kind: "rows", range: { limit: 10 } }, { adopt: () => {} }).load(BACKGROUND_CONTEXT);
+			const query = opened("a");
+			const window = query.read(
+				{ kind: "window", first: 10, from: { kind: "first", asked: 0 } },
+				{ adopt: () => {} },
+			);
+			await window.load(BACKGROUND_CONTEXT);
+			await grouped(
+				(c) => c.delete({ id: 2 }),
+				second === "a bulk write"
+					? (c) => c.deleteWhere((i: typeof Items.refs) => eq(i.kind as never, "none"))
+					: (c) => c.delete({ id: 4 }),
+			);
+			const read = new WeakRef([...s.reads.on(items.sql.table)!].find((each) => each.window !== undefined)!);
+			query.close();
+			const before = meter.counts()["chord.query.skips"] ?? 0;
+			await commitOf(items, (c) => c.delete({ id: 2 }));
+			expect((meter.counts()["chord.query.skips"] ?? 0) - before).toBe(0);
+			await expectCollected(read);
+			keeper.close();
+		});
+	}
+
+	// Round 7 (Opus S1): no test filed the keys a group's later step put in (a no-op of that `keysEntered` passed every
+	// suite); a row put by the second commit of a group and deleted by the third stayed in the window.
+	it("file the keys a group's later step put in for the steps after it", async () => {
+		const { opened, grouped } = await committing();
+		const query = opened("a");
+		let shown: unknown[] = [];
+		const sink = {
+			adopt: (run: ReadRun) => {
+				if (run.kind === "window") shown = run.rows.map((row) => row.id);
+			},
+		};
+		await query.read({ kind: "window", first: 10, from: { kind: "first", asked: 0 } }, sink).load(BACKGROUND_CONTEXT);
+		await grouped(
+			(c) => c.put({ id: 10, kind: "a", at: 10 }),
+			(c) => c.put({ id: 11, kind: "a", at: 11 }),
+			(c) => c.delete({ id: 11 }),
+		);
+		expect(shown).toEqual([10, 5, 4, 3, 2, 1]);
+		query.close();
+	});
+});
